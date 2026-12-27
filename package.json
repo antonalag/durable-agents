@@ -1,10 +1,19 @@
 {
   "name": "durable-agents",
   "version": "0.1.1",
-  "description": "Open-source durable execution runtime for AI agents",
+  "description": "Experimental TypeScript case study: journals workflow step results to SQLite or PostgreSQL and replays them on crash recovery. Not published to npm.",
+  "private": true,
   "type": "module",
   "license": "MIT",
   "author": "durable-agents contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/antonalag/durable-agents.git"
+  },
+  "homepage": "https://github.com/antonalag/durable-agents#readme",
+  "bugs": {
+    "url": "https://github.com/antonalag/durable-agents/issues"
+  },
   "engines": {
     "node": ">=22"
   },
