@@ -6,6 +6,7 @@ import type { ExecutionRun } from '../core/types.js';
 import { DurableError } from '../errors.js';
 import { HTMX_JS } from './htmx-asset.js';
 import { createSseHandler } from './sse.js';
+import { describeListenAddress, resolveDashboardHostname } from './bind-address.js';
 import { runsListPage, runsTable } from './views/runs-list.js';
 import { runDetailPage } from './views/run-detail.js';
 import { errorPage } from './views/error-page.js';
@@ -13,6 +14,15 @@ import { errorPage } from './views/error-page.js';
 export interface DashboardOptions {
   store: JournalStore;
   port?: number;
+  /**
+   * Address to bind. Defaults to '127.0.0.1' (loopback only). The dashboard has
+   * no authentication, so a non-loopback bind (e.g. '0.0.0.0' or '::') exposes
+   * run data to anyone who can reach the port; a warning is logged when the
+   * actual bound address is not loopback. Empty strings, strings containing
+   * whitespace, non-strings, and the ambiguous '0' are rejected with
+   * `DurableError('INVALID_CONFIG')`.
+   */
+  hostname?: string;
   eventBus?: EventBus;
 }
 
@@ -35,6 +45,7 @@ function sortRuns(runs: ExecutionRun[], sort: string): ExecutionRun[] {
 
 export async function startDashboard(options: DashboardOptions): Promise<DashboardServer> {
   const port = options.port ?? 3100;
+  const hostname = resolveDashboardHostname(options.hostname);
 
   const app = new Hono();
 
@@ -96,8 +107,13 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
   app.get('/events', createSseHandler(options.eventBus));
 
   return new Promise<DashboardServer>((resolve, reject) => {
-    const server = serve({ fetch: app.fetch, port }, () => {
-      console.log(`durable-agents dashboard listening on http://localhost:${port}`);
+    const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+      // Classify the address the socket actually bound to, not the configured
+      // text: names like 'localhost' resolve via DNS, and '127.1' or
+      // '::ffff:127.0.0.1' are loopback despite not matching a fixed list.
+      const { message, warning } = describeListenAddress(info.address, info.port);
+      console.log(message);
+      if (warning) console.warn(warning);
       resolve({
         port,
         close: () => new Promise<void>((res) => { server.close(() => res()); }),

@@ -979,7 +979,7 @@ import { startDashboard } from 'durable-agents/dashboard';
 
 #### startDashboard
 
-Starts the Hono web server with SSE live updates.
+Starts the Hono web server. If an `eventBus` is given, it also serves an SSE event stream at `/events`.
 
 ```ts
 function startDashboard(options: DashboardOptions): Promise<DashboardServer>;
@@ -987,6 +987,7 @@ function startDashboard(options: DashboardOptions): Promise<DashboardServer>;
 interface DashboardOptions {
   store: JournalStore;
   port?: number;        // Default: 3100
+  hostname?: string;    // Default: '127.0.0.1' (loopback only)
   eventBus?: EventBus;
 }
 
@@ -1004,6 +1005,15 @@ import { SqliteJournalStore } from 'durable-agents';
 
 const store = new SqliteJournalStore('./journal.db');
 const server = await startDashboard({ store, port: 3100 });
-// Dashboard at http://localhost:3100
+// Dashboard at http://127.0.0.1:3100
 await server.close();
 ```
+
+**Security:** the dashboard has no authentication.
+
+- **Bind address:** by default it binds only to `127.0.0.1`. A non-loopback `hostname` such as `'0.0.0.0'` or `'::'` must be set explicitly, and the dashboard then logs a warning via `console.warn`. The check uses the address the server actually bound to.
+- **Rejected values:** `''`, `'0'`, values containing whitespace, and non-strings are rejected with `DurableError` code `INVALID_CONFIG`.
+- **SSE payloads:** `/events` sends an allow-listed subset of each event and never includes `config`, `result`, `error`, or `generation`.
+- **Errors:** startup rejects with `DurableError` code `DASHBOARD_PORT_IN_USE` if the port is taken.
+
+See the [Dashboard Guide](./guides/dashboard.md#network-exposure) for the full field list and known limitations.
