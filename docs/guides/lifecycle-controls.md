@@ -1,10 +1,16 @@
 # Lifecycle Controls Guide
 
-durable-agents ships with built-in safeguards that prevent autonomous agents from running up costs, looping forever, or becoming unresponsive. This guide covers budget enforcement, loop detection, the kill switch, graceful stop, and the event hooks that let you monitor everything in real time.
+This guide covers the controls that stop a run: budget limits, loop detection, the kill switch and graceful stop, and the events they emit. All of them act at step boundaries. None of them interrupts a step function that is already running, and none of them reverts side effects that have already happened.
 
 ## Budget Enforcement
 
-Budget enforcement sets hard limits on cost, step count, and wall-clock time. It runs **before every step** — if a limit is exceeded, the workflow transitions to a graceful stop.
+Budget enforcement sets limits on step count, wall-clock time and recorded cost. Limits are checked **before every `ctx.step()` call** and **before and after every `ctx.parallel()` group**. When a limit is reached, the run moves to a graceful stop. Calls made through `withDurability`, `idempotent()` or the LangGraph adapter do not go through these checks.
+
+How each limit behaves:
+
+- **`maxSteps`** counts the run's executed `ctx.step()` and `ctx.parallel()` steps, including those executed before a crash; steps served from the journal during a recovery are not counted twice. The check happens before a step starts, so the step that finds the limit reached still runs, as the summary step of the graceful stop. With `maxSteps: 2` and a workflow of five steps, three steps run and the run ends `terminated` with `terminationReason: 'budget_exceeded'` (checked manually).
+- **`maxDurationMs`** is measured from the start of the run (or of the recovery) and is also only checked at step boundaries, so a long step can run past it.
+- **`maxCostUsd` does not limit spending in a normal run.** The running cost is the sum of the outcomes recorded under `ctx.step()` and `ctx.parallel()` keys, and those outcomes always record a cost of 0. Costs recorded by `withDurability` are not added, and the LangGraph adapter has no budget governance. During a recovery, the costs of all outcomes already recorded for the run are summed as the starting cost. See the limitation under [`BudgetConfig`](../api-reference.md#budgetconfig).
 
 ### BudgetConfig
 
@@ -14,9 +20,9 @@ import { DurableWorkflow } from 'durable-agents';
 const workflow = new DurableWorkflow('my-agent', agentFn, {
   store,
   budget: {
-    maxCostUsd: 0.50,       // stop after $0.50 spent
-    maxSteps: 20,           // stop after 20 steps
-    maxDurationMs: 60_000,  // stop after 60 seconds
+    maxSteps: 20,           // graceful stop once 20 steps have run (one summary step follows)
+    maxDurationMs: 60_000,  // graceful stop at the first step boundary after 60 seconds
+    maxCostUsd: 0.50,       // not enforced in a normal run (see above)
     warningThreshold: 0.8,  // emit warning at 80% usage (default)
   },
 });
@@ -24,16 +30,16 @@ const workflow = new DurableWorkflow('my-agent', agentFn, {
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `maxCostUsd` | `number \| undefined` | — | Maximum cumulative USD cost |
-| `maxSteps` | `number \| undefined` | — | Maximum total step count |
-| `maxDurationMs` | `number \| undefined` | — | Maximum wall-clock time from run start |
+| `maxCostUsd` | `number \| undefined` | — | Limit on the summed recorded cost. Not reached in a normal run (see above) |
+| `maxSteps` | `number \| undefined` | — | Step count at which the graceful stop starts |
+| `maxDurationMs` | `number \| undefined` | — | Wall-clock time from run start, checked at step boundaries |
 | `warningThreshold` | `number` | `0.8` | Fraction (0–1) at which a `budget:warning` event fires |
 
 ### How It Works
 
-1. Before each step, `checkBudget` evaluates all configured limits against current totals.
-2. When any metric crosses `warningThreshold` (default 80%), the runtime emits a `budget:warning` event. The warning fires once per metric.
-3. When any metric reaches or exceeds its limit, the runtime emits `budget:exceeded` and triggers a **graceful stop** — the agent gets one final summary step before termination.
+1. Before each step, `checkBudget` evaluates all configured limits against the run's current totals and elapsed time.
+2. When the metric closest to its limit crosses `warningThreshold` (default 80%), the runtime emits a `budget:warning` event, once per metric.
+3. When any metric reaches or exceeds its limit, the runtime emits `budget:exceeded` and starts a **graceful stop**: the step being entered runs as the summary step, and the next step call throws.
 
 ### BudgetCheckResult
 
@@ -114,19 +120,21 @@ After each step completes, the runtime:
 
 ## Kill Switch
 
-For situations that need immediate termination — no summary step, no cleanup.
+Stops a run without a summary step. The stop is **cooperative**: it takes effect at the next step boundary, not in the middle of a step.
 
 ```typescript
-workflow.terminate(runId, 'User requested abort');
+await workflow.terminate(runId, 'User requested abort');
 ```
 
 ### Behavior
 
-- The run is **immediately aborted** via `AbortController`
-- No final summary step is executed
-- The run status is set to `'terminated'` in the store
-- The termination reason is recorded in run metadata as `terminationReason: 'kill_switch'` with a `terminationDetail` field containing your reason string
-- Active heartbeats are cleaned up
+- `terminate()` first writes status `'terminated'` to the store, with `terminationReason: 'kill_switch'` and a `terminationDetail` field containing your reason string. Then it aborts the run's `AbortController`.
+- A step function that is already running is **not** interrupted: it runs to completion and its outcome is recorded. The signal is checked when the next `ctx.step()` or `ctx.parallel()` call starts, and that call throws an `AbortError`. A step function can observe `ctx.signal` itself to stop earlier.
+- The heartbeat keeps writing until the workflow function returns, because `run()` stops it on exit. In a manual check, `terminate()` resolved immediately, the in-flight step finished about 500 ms later, the heartbeat kept advancing in between, and `run()` then resolved with `undefined`.
+- No summary step is executed after the abort.
+- Side effects that already happened are not reverted.
+- `run()` resolves with `undefined` instead of the workflow's result (see [`DurableWorkflow`](../api-reference.md#durableworkflow)).
+- `terminate()` only works on runs started by the same `DurableWorkflow` instance; for other runs it throws `DurableError('RUN_TERMINATED')`.
 
 ### When to Use
 
@@ -154,34 +162,33 @@ running → stopping → terminated
 ### How It Works
 
 1. When a graceful stop is triggered (budget exceeded or loop detected), the lifecycle phase transitions from `running` to `stopping`.
-2. The next `ctx.step()` call is permitted — this is the summary step. The agent can use it to save progress, write a summary, or notify the user.
-3. The summary step has a **30-second timeout**. If it exceeds this, it's forcibly terminated.
+2. The next `ctx.step()` call is permitted — this is the summary step. A `ctx.parallel()` group is not permitted as a summary step; it throws an `AbortError`.
+3. The summary step's promise is subject to a **30-second timeout**. When it expires, the promise is rejected; the step function itself is not cancelled and may keep running.
 4. After the summary step completes (or times out), the phase transitions to `terminated`.
 5. Any subsequent `ctx.step()` calls throw an `AbortError`.
-6. The termination reason (`'budget_exceeded'` or `'loop_detected'`) is recorded in run metadata.
+6. If the workflow function then ends with that error, the run is stored as `terminated` with the termination reason (`'budget_exceeded'` or `'loop_detected'`) in its metadata, and `run()` resolves with `undefined`. If the summary step was the workflow's last step and the function returns normally, the run is stored as `completed`.
 
 ### Summary Step Timeout
 
-The 30-second timeout (`SUMMARY_STEP_TIMEOUT_MS`) prevents a misbehaving summary step from hanging forever:
+The 30-second timeout (`SUMMARY_STEP_TIMEOUT_MS`) keeps the run from waiting forever on a summary step:
 
 ```typescript
 // Internally, the runtime wraps the summary step:
 const result = await withTimeout(originalStep(name, fn), 30_000);
 ```
 
-If the timeout fires, the step throws and the run moves to `terminated` status.
+`withTimeout` only rejects the promise it returns; it does not stop the underlying function. When it fires, the summary step call throws and the run moves to `terminated` status, while the step function may still be running.
 
 ## Configuration Examples
 
-### Chatbot with Budget Only
+### Step Budget Only
 
-A customer-facing chatbot where you want to cap costs but loops aren't a concern (human drives conversation):
+A workflow where a step limit is enough and loops are not a concern (for example, a human drives each turn):
 
 ```typescript
 const chatbot = new DurableWorkflow('support-bot', handleChat, {
   store,
   budget: {
-    maxCostUsd: 1.00,
     maxSteps: 50,
     warningThreshold: 0.9, // warn late since human is driving
   },
@@ -206,13 +213,12 @@ const researcher = new DurableWorkflow('researcher', researchFn, {
 
 ### Both Controls Combined
 
-Production agent with full protection:
+Step and time limits together with loop detection:
 
 ```typescript
-const agent = new DurableWorkflow('prod-agent', agentFn, {
+const agent = new DurableWorkflow('long-agent', agentFn, {
   store,
   budget: {
-    maxCostUsd: 2.00,
     maxSteps: 100,
     maxDurationMs: 300_000, // 5 minutes
     warningThreshold: 0.8,

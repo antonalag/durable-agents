@@ -50,6 +50,17 @@ const result = await workflow.run('quantum computing');
 >
 > - `terminate()` persists the 'terminated' status to the durable store before aborting local execution (persistence-first semantics).
 > - If the store write fails, the error propagates to the caller and the run remains eligible for stale recovery (the abort signal still fires for best-effort local cleanup).
+> - The abort is cooperative: a step function that is already running is not interrupted (see [Kill Switch](./guides/lifecycle-controls.md#kill-switch)).
+> - It throws `DurableError('RUN_TERMINATED')` if the run is not active in this `DurableWorkflow` instance.
+
+> **What `run()` resolves with.** `run()` always creates a new run; it never resumes an existing one (recovery goes through `RecoveryEngine` or `autoRecover`). It resolves with the workflow function's return value when the run completes, and rejects with the function's error after marking the run `failed`. In these cases it **resolves with `undefined`** instead, without throwing, even though the declared return type is `TOutput`:
+>
+> - the run was stopped with `terminate()` (status `terminated`, `metadata.terminationReason: 'kill_switch'`);
+> - a budget limit or the loop detector stopped it (status `terminated`, `terminationReason` `'budget_exceeded'` or `'loop_detected'`);
+> - one of its writes was fenced because another worker claimed the run (no status is written by this worker);
+> - the `signal` passed in `options` was aborted (no status is written; the run stays `running` until it becomes stale).
+>
+> To tell a completed run from a stopped one, read the run from the store (`store.getRun(runId)`; the id is in the `run:started` event) and check its `status`.
 
 ---
 
@@ -85,7 +96,7 @@ const [a, b] = await ctx.parallel([
 
 ### RecoveryEngine
 
-Detects stale runs and replays them from the journal without re-executing completed steps.
+Detects stale runs and recovers an existing run. `recover()` loads every outcome recorded for the run's steps into a replay cursor, then calls the workflow function again from the beginning with the given input. A `ctx.step()` call whose key (run id, name, position) is in the cursor returns the recorded result without calling its function; any other step runs normally. Loading an outcome into the cursor does not mean it is used: a step that is no longer called with the same name at the same position runs again. A step that was interrupted before its outcome was recorded also runs again.
 
 ```ts
 class RecoveryEngine {
@@ -97,6 +108,7 @@ class RecoveryEngine {
     fn: WorkflowFn<TInput, TOutput>,
     input: TInput,
     generation: number,
+    currentWorkflowVersion?: string,
   ): Promise<TOutput>;
 }
 ```
@@ -111,17 +123,29 @@ class RecoveryEngine {
 
 The `generation` passed to `recover()` is the fencing token returned by `claimRunForRecovery` (the `RecoveryClaim.generation`). The engine threads it into every ownership-sensitive write, so a worker whose claim has been superseded is rejected rather than corrupting the winner's journal.
 
+`currentWorkflowVersion` is compared with the `workflowVersion` stored in the run's configuration before any cursor is built. If they differ, including when only one of them is defined, `recover()` throws `DurableError('INCOMPATIBLE_RECOVERY')` and leaves the run in `recovering`. Pass the same value the workflow was started with, or omit it if the run was started without one. See [Workflow Version Compatibility](./guides/recovery.md#workflow-version-compatibility).
+
 **Usage:**
 
 ```ts
-import { RecoveryEngine, EventBus, SqliteJournalStore } from 'durable-agents';
+import { EventBus, RecoveryEngine, SqliteJournalStore, type WorkflowFn } from 'durable-agents';
+
+const store = new SqliteJournalStore('./journal.db');
+const workflowFn: WorkflowFn<{ topic: string }, string> = async (ctx, input) =>
+  ctx.step('research', () => `notes about ${input.topic}`);
 
 const engine = new RecoveryEngine(store, new EventBus(), 30_000);
-const stale = await engine.detectStaleRuns();
-for (const run of stale) {
+for (const run of await engine.detectStaleRuns()) {
+  if (run.config.name !== 'research') continue; // only recover runs of this workflow
   const claim = await store.claimRunForRecovery(run.runId);
   if (!claim) continue; // run is terminal, or another worker raced ahead
-  await engine.recover(claim.run.runId, workflowFn, run.metadata.input, claim.generation);
+  await engine.recover(
+    claim.run.runId,
+    workflowFn,
+    claim.run.metadata.input as { topic: string }, // DurableWorkflow.run() stores the input here
+    claim.generation,
+    'research@1', // the workflowVersion the run was started with; omit if it had none
+  );
 }
 ```
 
@@ -162,7 +186,13 @@ Periodically updates `lastHeartbeat` on a run to signal liveness. Used by the ru
 
 ```ts
 class Heartbeat {
-  constructor(store: JournalStore, runId: string, intervalMs: number);
+  constructor(
+    store: JournalStore,
+    runId: string,
+    intervalMs: number,
+    generation: number,   // the fencing generation the caller holds
+    eventBus?: EventBus,  // receives heartbeat:failed and heartbeat:fenced
+  );
 
   start(): void;
   stop(): void;
@@ -170,12 +200,16 @@ class Heartbeat {
 }
 ```
 
+Each beat calls `store.updateHeartbeat(runId, generation)`. If the update is not applied because the run's generation has moved on, the heartbeat stops itself and emits `heartbeat:fenced`. A store error emits `heartbeat:failed`. `DurableWorkflow` and `RecoveryEngine` create and stop heartbeats themselves; constructing one directly is only needed when driving the store by hand.
+
 **Usage:**
 
 ```ts
-import { Heartbeat } from 'durable-agents';
+import { EventBus, Heartbeat, SqliteJournalStore } from 'durable-agents';
 
-const heartbeat = new Heartbeat(store, run.runId, 10_000);
+const store = new SqliteJournalStore('./journal.db');
+const run = await store.createRun({ name: 'manual-run' });
+const heartbeat = new Heartbeat(store, run.runId, 10_000, run.recoveryGeneration, new EventBus());
 heartbeat.start();
 // ... do work ...
 heartbeat.stop();
@@ -185,7 +219,7 @@ heartbeat.stop();
 
 ### SqliteJournalStore
 
-SQLite-backed `JournalStore` using `better-sqlite3`. Good for development and single-process production.
+SQLite-backed `JournalStore` using `better-sqlite3`. File-based storage, appropriate for development, experimentation and scenarios compatible with its concurrency characteristics.
 
 ```ts
 class SqliteJournalStore implements JournalStore {
@@ -207,11 +241,13 @@ import { SqliteJournalStore } from 'durable-agents';
 const store = new SqliteJournalStore('./journal.db');
 ```
 
+**Schema management:** the constructor enables WAL mode and foreign keys, then creates the schema from an inline DDL string. The SQL lives in the source instead of being read from a file at runtime, which avoids filesystem lookups inside the bundled output. A database created by an earlier version gets the `cost_usd`, `recovery_generation` and `owner_token` columns added on open.
+
 ---
 
 ### PostgresJournalStore
 
-PostgreSQL-backed `JournalStore` using `pg.Pool`. Suited for multi-process and production deployments.
+PostgreSQL-backed `JournalStore` using `pg.Pool`. Centralized storage for scenarios where several processes share one database.
 
 ```ts
 class PostgresJournalStore implements JournalStore {
@@ -233,7 +269,10 @@ import { PostgresJournalStore } from 'durable-agents';
 const store = new PostgresJournalStore({
   connectionString: process.env.DATABASE_URL,
 });
+await store.migrate(); // required before first use; idempotent
 ```
+
+**Schema management:** unlike the SQLite store, the constructor does not touch the database. `migrate()` runs an inline SQL constant (`CREATE ... IF NOT EXISTS`) and then `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for `cost_usd`, `recovery_generation` and `owner_token`, so it is safe to call on every startup. As in the SQLite store, the SQL is embedded in the source rather than read from a file at runtime.
 
 ---
 
@@ -306,7 +345,7 @@ if (result.detected) console.log(`Loop: ${result.loopType}`);
 
 ### idempotent
 
-Post-persistence at-most-once execution wrapper for tool calls within a single process. Computes a deterministic operation key from the run, tool name, and args — if already recorded, returns the cached result.
+Reuses a recorded result for a tool call within one run. Computes the operation key `SHA-256(runId, toolName, args)` and calls `ctx.idempotent(key, fn)`: if an outcome with that key is already recorded, it returns that result instead of calling `fn`. Because the key contains the run id, a different run does not see the result.
 
 ```ts
 function idempotent<TArgs, TResult>(
@@ -340,9 +379,11 @@ const result = await idempotent(ctx, 'web-search', { query: 'AI agents' }, async
 
 > **Semantics and limitations:**
 >
-> `ctx.idempotent()` provides at-most-once semantics within a single living process, contingent on the outcome being durably persisted. If the process crashes between `fn()` execution and outcome persistence, the function will be called again on recovery — at-most-once is **not** guaranteed across crashes during the persistence window.
+> **`idempotent()` and `ctx.idempotent()` have different scopes.** `idempotent()` builds a key that includes the run id, so it deduplicates within one run. `ctx.idempotent(key, fn)` uses `key` as is, and `JournalStore.getOutcomeByKey()` looks outcomes up by key across the whole store without filtering by run. A literal key such as `'send-email-user-123'` therefore returns a result recorded by an earlier run.
 >
-> **Concurrent same-key calls are not coordinated.** `idempotent()` checks for an existing outcome and, if none exists, runs `fn()` and records the result — there is no lock between the check and the write. If two calls with the *same* key run concurrently (in the same process or across processes), both may observe "no outcome yet" and both may execute `fn()`. The `UNIQUE(operation_key)` constraint still prevents duplicate *persistence* — the second `recordOutcome` is rejected — but the side effect inside `fn()` may have already run twice. There is deliberately no locking or single-flight coordination in v0.1.1.
+> **Not exactly-once.** If the process crashes between `fn()` returning and the outcome being persisted, nothing was recorded and `fn()` is called again on the next attempt or recovery.
+>
+> **Concurrent same-key calls are not coordinated.** Both functions check for an existing outcome and, if none exists, run `fn()` and record the result, with no lock between the check and the write. If two calls with the *same* key run concurrently (in the same process or across processes), both may observe "no outcome yet" and both may execute `fn()`. The `UNIQUE(operation_key)` constraint still prevents duplicate *persistence* (the second `recordOutcome` is rejected), but the side effect inside `fn()` may have already run twice. There is no locking or single-flight coordination.
 >
 > For external operations requiring stronger guarantees (e.g., sending payments, dispatching webhooks), pair with service-level idempotency keys provided by the downstream service.
 
@@ -466,6 +507,7 @@ Configuration for a workflow run.
 ```ts
 interface RunConfig {
   name: string;
+  workflowVersion?: string;       // Opt-in recovery compatibility token
   maxSteps?: number;
   budget?: BudgetConfig;
   loopDetection?: LoopConfig;
@@ -492,7 +534,7 @@ interface BudgetConfig {
 }
 ```
 
-`costFunction` converts extracted token counts into a USD cost. It is applied inside the adapters (LangGraph, AI SDK) where token counts are available, before the outcome is persisted. It must be a pure, synchronous function — no network calls or async work. If it throws, or returns `NaN`, `Infinity`, or a negative value, the adapter throws and the outcome is not persisted.
+`costFunction` converts extracted token counts into a USD cost. It is applied only inside the adapters (LangGraph, AI SDK), where token counts are available, before the adapter persists its outcome. It must be a pure, synchronous function — no network calls or async work. If it throws, or returns `NaN`, `Infinity`, or a negative value, the adapter throws and the outcome is not persisted. The cost it produces is recorded on the outcome, but it is not counted towards `maxCostUsd` during a normal run (see the limitation below).
 
 ```ts
 const budget: BudgetConfig = {
@@ -502,9 +544,9 @@ const budget: BudgetConfig = {
 };
 ```
 
-Cost is only produced where an adapter extracts tokens; core `ctx.step()` outcomes always record `costUsd: 0`. `maxCostUsd` enforces a budget over the observed `OutcomeRecord.tokens.costUsd` values — it does not guarantee total external LLM spend.
-
-> **Limitation — `maxCostUsd` is adapter-dependent:** The durable run cost is derived from the sum of `OutcomeRecord.tokens.costUsd` for all completed steps. The core `ctx.step()` path records `costUsd: 0` for all outcomes. Without a framework adapter (LangGraph, AI SDK) that provides real token costs, `maxCostUsd` cannot enforce spending limits. Budget enforcement is post-step: a step may push cost above the limit, and enforcement fires before the next step.
+> **Limitation: `maxCostUsd` does not limit spending in a normal run.** The budget's running cost is built from the outcomes recorded under `ctx.step()` and `ctx.parallel()` keys. Those outcomes always record `costUsd: 0`, and the runtime never applies `costFunction` to them. The costs that `withDurability` records are stored under a different key and are not added during the run, and the LangGraph adapter has no budget governance. In a manual check, five `withDurability` calls recorded 5 USD in total against `maxCostUsd: 0.5`, no `budget:exceeded` event fired, and the run completed with `totals.cost` 0. During a recovery, the costs of all outcomes already recorded for the run, adapters' included, are summed as the starting cost, so they can count towards the limit from that point on. The runtime tests exercise `maxCostUsd` by injecting costs into `ctx.step()` outcomes through a wrapped or mocked store; no test combines `maxCostUsd` with an adapter.
+>
+> `maxSteps` and `maxDurationMs` do not depend on costs. All limits are checked at step boundaries (before each `ctx.step()`, and before and after each `ctx.parallel()` group), so a step that is running is never interrupted by a budget. See [Budget Enforcement](./guides/lifecycle-controls.md#budget-enforcement).
 
 ---
 
@@ -710,8 +752,11 @@ interface DurableWorkflowOptions {
   eventBus?: EventBus;
   budget?: BudgetConfig;
   loopDetection?: LoopConfig;
+  workflowVersion?: string;       // Stored in each run's config; recovery refuses a mismatch
 }
 ```
+
+`workflowVersion` is copied into the configuration of every run the workflow starts, and `autoRecover` passes it to `RecoveryEngine.recover()`. See [Workflow Version Compatibility](./guides/recovery.md#workflow-version-compatibility).
 
 ---
 
@@ -804,10 +849,21 @@ type DurableErrorCode =
   | 'STORE_ERROR'
   | 'INVALID_CONFIG'
   | 'FENCED'
+  | 'INCOMPATIBLE_RECOVERY'
   | 'DASHBOARD_PORT_IN_USE';
 ```
 
-`'FENCED'` is thrown by ownership-sensitive `JournalStore` writes when the caller's held generation no longer matches the run's persisted `recovery_generation` (see [Generation fencing](#recoveryengine)).
+Codes the library actually throws:
+
+| Code | Thrown by |
+|------|-----------|
+| `INVALID_CONFIG` | Configuration validation in the `DurableWorkflow` constructor, an invalid `costFunction` result in the adapters, an invalid dashboard `hostname` |
+| `FENCED` | Ownership-sensitive `JournalStore` writes when the caller's held generation no longer matches the run's persisted `recovery_generation` (see [Concurrency Model](./concepts.md#concurrency-model)). `DurableWorkflow.run()` catches it and resolves with `undefined`; `RecoveryEngine.recover()` rethrows it |
+| `INCOMPATIBLE_RECOVERY` | `RecoveryEngine.recover()` and the LangGraph adapter's `beforeAgent`, when the run's `workflowVersion` does not match the current one |
+| `RUN_TERMINATED` | `DurableWorkflow.terminate()`, when the run is not active in that instance |
+| `DASHBOARD_PORT_IN_USE` | `startDashboard()`, when the port is taken |
+
+`BUDGET_EXCEEDED`, `LOOP_DETECTED` and `STORE_ERROR` are declared but not thrown anywhere in the current code. A budget or loop stop does not reject `run()`; it resolves with `undefined` (see [`DurableWorkflow`](#durableworkflow)).
 
 **Usage:**
 
@@ -827,7 +883,7 @@ try {
 
 ### DurableAdapterError
 
-Error thrown by framework adapters for adapter-specific failures.
+Error class for adapter-specific failures. It is exported, but the current adapters do not throw it.
 
 ```ts
 class DurableAdapterError extends Error {
@@ -879,7 +935,7 @@ import { createDurableMiddleware, extractLangGraphTokens } from 'durable-agents/
 
 #### createDurableMiddleware
 
-Creates a middleware object with `beforeAgent`, `afterModel`, and `afterAgent` hooks for LangGraph integration.
+Creates an object with optional `beforeAgent`, `afterModel`, and `afterAgent` hooks for the caller to invoke. It is an experimental prototype: it does not attach to a LangGraph graph and does not replay recorded responses. See the [Adapters Guide](./guides/adapters.md#langgraph-adapter-experimental-prototype) for what it does.
 
 ```ts
 function createDurableMiddleware(options: LangGraphDurableOptions): DurableMiddleware;
@@ -924,7 +980,7 @@ import { withDurability, extractAiSdkTokens } from 'durable-agents/ai-sdk';
 
 #### withDurability
 
-Wraps an AI SDK call with outcome journaling. Skips re-execution on recovery if the operation key is already recorded.
+Wraps a call with outcome journaling. If an outcome with its operation key is already recorded (for example when the run is being recovered), it returns that result instead of calling `fn`. Its token extractor reads `usage.promptTokens` and `usage.completionTokens`, which AI SDK 7 does not expose, and the cost it records is not counted towards `maxCostUsd` during a normal run (see [`BudgetConfig`](#budgetconfig)). See the [Adapters Guide](./guides/adapters.md#ai-sdk-adapter-withdurability).
 
 ```ts
 function withDurability<T>(
