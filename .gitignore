@@ -32,5 +32,10 @@ previous-investigation/
 # Logs
 *.log
 
+# Captured build and test output
+build_err*.txt
+vitest.err
+vitest.json
+
 # TypeScript
 *.tsbuildinfo
