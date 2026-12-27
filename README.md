@@ -48,7 +48,7 @@ sequenceDiagram
 - **Budget enforcement** — cost, steps, and duration limits with graceful stop
 - **Loop detection** — same-tool, no-progress, and oscillation patterns
 - **Kill switch** — `workflow.terminate(runId, reason)` for immediate abort
-- **Web dashboard** — Hono server with htmx and SSE live updates
+- **Web dashboard** — Hono server with server-rendered run list and step timelines (reload to refresh), bound to `127.0.0.1` by default, plus an optional `/events` SSE stream
 - **CLI** — `npx durable-agents dashboard` / `npx durable-agents recover`
 - **Event hooks** — `workflow.on('budget:warning', handler)`
 - **Config validation** — descriptive errors at construction time
@@ -151,7 +151,7 @@ const result = await idempotent(ctx, 'send-webhook', { url, payload }, () =>
 ```typescript
 import { startDashboard } from 'durable-agents/dashboard';
 await startDashboard({ store, port: 3100 });
-// → http://localhost:3100 — live run monitoring with SSE
+// → http://127.0.0.1:3100 — run list and step timelines (reload the page to see new state)
 ```
 
 ```bash
@@ -169,7 +169,7 @@ npx durable-agents recover --db ./agent.db  # Recover stale runs
 - [**Recovery Guide**](./docs/guides/recovery.md) — Crash detection, replay, auto-recovery
 - [**Adapters Guide**](./docs/guides/adapters.md) — LangGraph.js, AI SDK, standalone
 - [**Lifecycle Controls**](./docs/guides/lifecycle-controls.md) — Budgets, loops, kill switch
-- [**Dashboard Guide**](./docs/guides/dashboard.md) — Web UI, CLI, SSE live updates
+- [**Dashboard Guide**](./docs/guides/dashboard.md) — Web UI, CLI, network exposure, SSE event stream
 
 ---
 

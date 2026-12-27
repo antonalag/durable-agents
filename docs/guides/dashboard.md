@@ -1,6 +1,6 @@
 # Dashboard Guide
 
-The durable-agents dashboard is a lightweight web UI for monitoring workflow runs, inspecting step timelines, and observing events in real time. You can start it programmatically from your application or via the CLI.
+The durable-agents dashboard is a lightweight web UI for monitoring workflow runs and inspecting step timelines. Pages are rendered on request, so the runs list only shows new state after you reload the page. When an `EventBus` is provided, the dashboard also exposes an SSE event stream at `/events` for programmatic consumers (see [SSE Event Stream](#sse-event-stream)). You can start it programmatically from your application or via the CLI.
 
 ## Starting Programmatically
 
@@ -24,7 +24,30 @@ console.log(`Dashboard at http://localhost:${server.port}`);
 |--------|------|---------|-------------|
 | `store` | `JournalStore` | *(required)* | The journal store to read runs and steps from |
 | `port` | `number` | `3100` | HTTP port for the dashboard server |
-| `eventBus` | `EventBus` | `undefined` | Enables live SSE updates when provided |
+| `hostname` | `string` | `'127.0.0.1'` | Address to bind. Loopback only by default; see [Network Exposure](#network-exposure) |
+| `eventBus` | `EventBus` | `undefined` | Enables the `/events` SSE stream when provided |
+
+### Network Exposure
+
+The dashboard has **no authentication**. Anyone who can reach its port can read every run, step timeline, and the live event stream. For that reason it binds to `127.0.0.1` (loopback) by default and is only reachable from the same machine.
+
+To expose it on a network, set `hostname` explicitly:
+
+```typescript
+// All IPv4 interfaces. Only do this on a trusted network or behind an
+// authenticating reverse proxy.
+const server = await startDashboard({ store, hostname: '0.0.0.0' });
+```
+
+- `'0.0.0.0'` (all IPv4 interfaces) and `'::'` (all IPv6 interfaces, plus IPv4 on dual-stack hosts) are allowed, but only when set explicitly.
+- Whether the bind is loopback is decided from the address the server actually bound to, not from the text you configured. `127.0.0.0/8`, `::1`, and IPv4-mapped loopback (`::ffff:127.0.0.1`) count as loopback. `'localhost'` counts as loopback if it resolves to one of those.
+- When the bound address is not loopback, the dashboard logs a `WARNING` (via `console.warn`) saying it has no authentication. For `0.0.0.0` and `::` the warning says it is listening on all network interfaces.
+- The startup log prints the real bound address. IPv6 addresses are shown in brackets, e.g. `http://[::1]:3100`.
+- These values are rejected with `DurableError` code `INVALID_CONFIG`: an empty string, any value containing whitespace, a non-string value, and `'0'`. Node treats `''` and `'0'` as "all interfaces" without that being obvious, so they are refused. Write `'0.0.0.0'` or `'::'` instead.
+
+**Docker and other containers.** Before this change the dashboard listened on all interfaces. Inside a container, a loopback bind cannot be reached through a published port (`docker run -p 3100:3100`). If you relied on that, pass `hostname: '0.0.0.0'` and restrict access at the network level.
+
+**Known limitation: DNS rebinding.** The dashboard does not validate the `Host` header. A loopback bind stops direct remote connections, but it does not protect against DNS rebinding: a malicious web page opened in a browser on the same machine could still read the dashboard through it. Do not run the dashboard on machines where you browse untrusted sites if its data is sensitive.
 
 ### Return Value
 
@@ -76,6 +99,8 @@ npx durable-agents dashboard --postgres postgresql://localhost:5432/agents
 ```
 
 The CLI connects to the specified store and opens the dashboard. Press `Ctrl+C` to stop.
+
+The CLI always binds to `127.0.0.1` and has no flag to change the address. To expose the dashboard on a network, start it programmatically with an explicit `hostname` (see [Network Exposure](#network-exposure)).
 
 ## Runs List
 
@@ -135,48 +160,63 @@ The timeline table shows every step in execution order:
 
 Steps with `attempt > 1` display a recovery badge (`↻ recovered`) and are highlighted in the table. This makes it easy to see which steps were replayed from the journal after a crash.
 
-## Live Updates (SSE)
+## SSE Event Stream
 
-The dashboard uses Server-Sent Events for real-time updates without polling.
+The dashboard exposes a Server-Sent Events stream at `/events` that forwards runtime events from the `EventBus`.
 
 ### How It Works
 
-The `/events` endpoint streams events from the `EventBus` to connected browser clients. Each event is formatted as a standard SSE message:
+Each event is written as a standard SSE message. The `event:` line carries the event type and the `data:` line carries a JSON object:
 
 ```
 event: run:started
-data: {"type":"run:started","runId":"abc123","timestamp":"..."}
+data: {"type":"run:started","runId":"abc123","timestamp":"2026-01-02T03:04:05.000Z"}
 
 event: step:completed
-data: {"type":"step:completed","runId":"abc123","stepId":"s1","timestamp":"..."}
+data: {"type":"step:completed","runId":"abc123","timestamp":"2026-01-02T03:04:05.000Z","stepId":"6f1c…","nodeName":"search","sequence":0,"cost":{"inputTokens":10,"outputTokens":20,"costUsd":0.01},"durationMs":42}
 
 ```
 
-### Supported Events
+### Event Payloads
 
-The SSE stream includes all EventBus event types:
+The stream is unauthenticated, so the `data` object is built from an allow-list. Every message includes `type`, `runId`, and `timestamp` (ISO 8601). The other fields depend on the event:
 
-- `run:started`, `run:completed`, `run:failed`, `run:recovered`
-- `step:started`, `step:completed`
-- `budget:warning`, `budget:exceeded`
-- `loop:detected`
-- `heartbeat:failed`, `heartbeat:fenced`
+| Event | Additional fields |
+|-------|-------------------|
+| `run:started` | none |
+| `run:completed` | `totals` (`cost`, `tokens`, `steps`, `recoveryCount`) |
+| `run:failed` | `lastCompletedStep` (when known) |
+| `run:recovered` | `recoveredFromStep`, `totalStepsRecovered` |
+| `step:started` | `stepId`, `nodeName`, `sequence` |
+| `step:completed` | `stepId`, `nodeName`, `sequence`, `cost` (`inputTokens`, `outputTokens`, `costUsd`), `durationMs` |
+| `budget:warning` | `currentCost`, `budgetLimit`, `percentUsed` |
+| `budget:exceeded` | `currentCost`, `budgetLimit`, `action` |
+| `loop:detected` | `loopType`, `detectedAtStep`, `repetitions` |
+| `heartbeat:failed` | none |
+| `heartbeat:fenced` | none |
 
-### htmx Integration
+These fields are **never** sent, even though the in-process `EventBus` events carry them:
 
-The runs list page uses htmx's SSE extension to auto-update table rows when events arrive:
+- `config` on `run:started`, including `config.metadata` and budget settings
+- `result` on `run:completed`
+- `error` on `run:failed` and `heartbeat:failed`: no message, stack, `cause`, or other error properties
+- `generation` on `heartbeat:fenced`
+
+Nested objects (`totals`, `cost`) are rebuilt from the listed keys only. To get the full event objects, subscribe to the `EventBus` in your own process instead of reading `/events`.
+
+### Live Table Updates (Not Working)
+
+The runs list page has htmx SSE attributes:
 
 ```html
 <div hx-ext="sse" sse-connect="/events" sse-swap="run:started,run:completed,run:failed">
-  <!-- table content auto-updates -->
-</div>
 ```
 
-No JavaScript needed on the client beyond the included htmx library. When a run event fires, the table refreshes to reflect the new state.
+These attributes have no effect. The bundled htmx (2.0.4 core) does not include the SSE extension, so the browser never opens a connection to `/events` and the table **does not update automatically**. Reload the page to see new state. This was already the case before the SSE payload changes and will be fixed separately.
 
 ### Requirement: EventBus
 
-SSE only works if you pass an `eventBus` to `startDashboard`. Without it, the `/events` endpoint returns a `400` response. When using the CLI, an internal EventBus is created automatically.
+The `/events` endpoint only works if you pass an `eventBus` to `startDashboard`. Without it, the endpoint returns a `400` response. The CLI does not currently attach an `EventBus`, so `/events` returns `400` when the dashboard is started from the CLI.
 
 ## CLI Recovery Command
 

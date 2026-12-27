@@ -56,6 +56,29 @@ Out of scope:
   workflow function supplied by the operator, or physical/privileged access to
   the machine running the runtime.
 
+## Dashboard Deployment
+
+The web dashboard (`durable-agents/dashboard` and `npx durable-agents dashboard`)
+has **no authentication or authorization**. Anyone who can reach its port can
+read run listings, step timelines, costs, and the `/events` stream.
+
+- **Default bind:** `startDashboard()` binds to `127.0.0.1` unless you pass a
+  `hostname`. The CLI always uses this default.
+- **Remote exposure is opt-in:** setting `hostname` to `'0.0.0.0'`, `'::'`, or
+  any other non-loopback address exposes the dashboard to the network. The
+  dashboard logs a warning when the bound address is not loopback. Only do this
+  on a trusted network, or behind a reverse proxy that enforces authentication
+  and TLS.
+- **Rejected values:** `''`, `'0'`, values containing whitespace, and
+  non-strings are rejected, so an all-interfaces bind cannot happen silently.
+- **Event stream contents:** `/events` sends only allow-listed metadata (ids,
+  counters, costs, enums). Workflow `result`, `error` details, run `config`
+  (including `metadata`), and fencing `generation` are never sent.
+- **Known limitation, DNS rebinding:** the dashboard does not validate the
+  `Host` header. A loopback bind does not protect against DNS rebinding, so a
+  malicious page opened in a local browser could read dashboard data. This is
+  not yet mitigated.
+
 ## Handling Secrets and Data
 
 When preparing a report, **do not include real credentials, API keys, tokens,
