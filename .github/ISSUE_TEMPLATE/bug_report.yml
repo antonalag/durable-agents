@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please fill out the sections below.
+        Please fill out the sections below. This is an experimental case study with no guaranteed maintenance, so a response, fix or release is not promised.
 
   - type: textarea
     id: description
@@ -23,7 +23,7 @@ body:
       label: Steps to Reproduce
       description: Steps to reproduce the behavior.
       placeholder: |
-        1. Install durable-agents
+        1. Build the repository (pnpm install --frozen-lockfile && pnpm build)
         2. Configure store...
         3. Run workflow...
         4. Observe error...
@@ -70,8 +70,8 @@ body:
       description: Provide details about your environment.
       placeholder: |
         - OS: Ubuntu 24.04
-        - Node.js: 20.x
-        - durable-agents: 0.1.0
+        - Node.js: 22.x
+        - Commit or branch: <git commit hash>
         - Store: SQLite / Postgres
         - Framework: LangGraph.js / AI SDK / none
     validations:

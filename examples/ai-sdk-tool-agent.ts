@@ -1,37 +1,51 @@
 /**
- * Example: AI SDK Tool Agent with durable-agents
+ * Simulated tool-calling agent: what `idempotent()` does and does not deduplicate.
  *
- * Shows how to add durability and idempotent tools to an AI agent.
- * Since the `ai` package isn't installed, we use DurableWorkflow + ctx.step()
- * directly — these are the same primitives that withDurability() calls under the hood.
+ * Framework use: none. The Vercel AI SDK (`ai` package) is not imported. `mockGenerateText`
+ * stands in for a model call and `sendWebhook` for a side-effecting tool; both are local functions.
+ * The `withDurability` adapter from `durable-agents/ai-sdk` is not exercised either.
  *
- * In a real Vercel AI SDK project, you'd do:
+ * What it shows:
+ *   - Within one run, a second `idempotent()` call with the same tool name and arguments returns the
+ *     recorded result and does not call the tool again.
+ *   - A second run with the same input does call the tool again: the idempotency key includes the
+ *     run id, so recorded results are not shared between runs.
  *
- *   import { withDurability } from 'durable-agents/ai-sdk';
+ * What it does not show: crash recovery, the window between a tool's side effect and the moment its
+ * result is recorded (a crash there makes the tool run again on recovery), concurrent calls with the
+ * same key (they are not coordinated), or any behavior of the real AI SDK.
+ *
+ * Requirements: run `pnpm build` first; Node.js that can run TypeScript directly (see examples/README.md).
+ *
+ * Run: node examples/ai-sdk-tool-agent.ts
+ *
+ * For reference, this is how the unverified adapter is called inside a workflow function. It is not
+ * run here, and it has known problems: it keys outcomes by run id and name only, so two calls with
+ * the same name in one run return the first result, and its token extractor reads
+ * `usage.promptTokens`/`usage.completionTokens`, which AI SDK 7.1.21 does not expose
+ * (it reports `inputTokens`/`outputTokens`).
+ *
  *   import { generateText } from 'ai';
+ *   import { withDurability } from 'durable-agents/ai-sdk';
  *
- *   const result = await withDurability({ store, ctx, eventBus }, 'generate', () =>
- *     generateText({ model: openai('gpt-4o'), prompt: 'Plan my task' })
- *   );
- *
- * The recovery and idempotency semantics are identical either way.
- *
- * Run: npx tsx examples/ai-sdk-tool-agent.ts
+ *   const eventBus = new EventBus();
+ *   const workflow = new DurableWorkflow('agent', async (ctx, input) => {
+ *     const plan = await withDurability({ store, ctx, eventBus }, 'generate-plan', () =>
+ *       generateText({ model, prompt: `Plan for: ${input.task}` }),
+ *     );
+ *     // ...
+ *   }, { store, eventBus });
  */
 
-import { DurableWorkflow, SqliteJournalStore, EventBus, idempotent } from 'durable-agents';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DurableWorkflow, EventBus, SqliteJournalStore, idempotent } from 'durable-agents';
 
-const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
-const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
-const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
-const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-// --- Mock AI SDK generateText (in real code: import { generateText } from 'ai') ---
+// Stand-in for a model call. The usage field names follow the shape the adapter's extractor reads,
+// not the shape of AI SDK 7.
 async function mockGenerateText(prompt: string) {
   await sleep(30);
   return {
@@ -40,108 +54,74 @@ async function mockGenerateText(prompt: string) {
   };
 }
 
-// --- Mock side-effecting tool (needs idempotency!) ---
-let webhookCallCount = 0;
+// Stand-in for a side-effecting tool. The counter records how many times it really ran.
+let webhookCalls = 0;
 async function sendWebhook(payload: string) {
-  webhookCallCount++;
+  webhookCalls++;
   await sleep(20);
-  return { status: 'delivered', id: `wh-${Date.now()}` };
+  return { status: 'delivered', id: `wh-${webhookCalls}`, payloadLength: payload.length };
 }
 
 async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'ai-sdk-example-'));
-  const dbPath = join(dir, 'agent.db');
-  const store = new SqliteJournalStore(dbPath);
+  const store = new SqliteJournalStore(join(dir, 'agent.db'));
   const eventBus = new EventBus();
+  const failures: string[] = [];
+  const check = (ok: boolean, description: string) => {
+    console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${description}`);
+    if (!ok) failures.push(description);
+  };
 
-  console.log(cyan('\n AI SDK Tool Agent — durable-agents\n'));
-  console.log(dim('Demonstrates: withDurability pattern + idempotent tool calls'));
-  console.log(dim('─────────────────────────────────────────────────────────\n'));
+  try {
+    const workflow = new DurableWorkflow(
+      'simulated-tool-agent',
+      async (ctx, input: { task: string }) => {
+        const plan = await ctx.step('generate-plan', () => mockGenerateText(`Plan for: ${input.task}`));
+        console.log(`  generate-plan: "${plan.text}"`);
 
-  // The workflow wraps an AI agent that:
-  // 1. Generates a plan (like calling generateText)
-  // 2. Sends a webhook notification — idempotent (fires AT MOST ONCE)
-  // 3. Sends the SAME webhook again — returns cached result, no duplicate call
-  // 4. Generates a final summary
-  //
-  // The idempotent() wrapper guarantees that side-effecting tools never re-fire,
-  // even if the agent crashes mid-execution and recovers from the journal.
+        // The key is computed from (run id, tool name, arguments).
+        const args = { url: 'https://api.example.com/hook', payload: plan.text };
+        const first = await idempotent(ctx, 'send-notification', args, () => sendWebhook(plan.text));
+        console.log(`  send-notification, 1st call: ${first.id}`);
+        const second = await idempotent(ctx, 'send-notification', args, () => sendWebhook(plan.text));
+        console.log(`  send-notification, 2nd call with the same arguments: ${second.id}`);
 
-  const workflow = new DurableWorkflow(
-    'ai-sdk-tool-agent',
-    async (ctx, input: { task: string }) => {
-      // Step 1: Generate a plan (equivalent to withDurability wrapping generateText)
-      // On recovery, this returns the cached result from the journal — no LLM call.
-      const plan = await ctx.step('generate-plan', () =>
-        mockGenerateText(`Plan for: ${input.task}`),
-      );
-      console.log(green('  [ok] generate-plan'), dim(`— ${plan.usage.completionTokens} tokens`));
+        const summary = await ctx.step('generate-summary', () =>
+          mockGenerateText(`Summarize webhook result: ${first.status}`),
+        );
+        console.log(`  generate-summary: "${summary.text}"`);
+        return { first, second };
+      },
+      { store, eventBus },
+    );
 
-      // Step 2: Call an idempotent tool (first time — actually executes)
-      // idempotent() computes a key from (runId + toolName + args).
-      // If the key already has a recorded outcome, it skips execution entirely.
-      console.log(dim('    ↳ calling send-notification (first time)'));
-      const result1 = await idempotent(
-        ctx,
-        'send-notification',
-        { url: 'https://api.example.com/hook', payload: plan.text },
-        () => sendWebhook(plan.text),
-      );
-      console.log(green('  [ok] send-notification'), dim(`— ${result1.status}`));
+    console.log('\nRun 1');
+    const run1 = await workflow.run({ task: 'summarize latest research papers' });
+    const callsAfterRun1 = webhookCalls;
 
-      // Step 3: Call the SAME idempotent tool with the SAME args (cache hit!)
-      // Because the operation key is identical, it returns the stored result.
-      // The webhook is NOT sent again — crucial for billing APIs, notifications, etc.
-      console.log(dim('    ↳ calling send-notification (same args — should hit cache)'));
-      const result2 = await idempotent(
-        ctx,
-        'send-notification',
-        { url: 'https://api.example.com/hook', payload: plan.text },
-        () => sendWebhook(plan.text),
-      );
-      console.log(
-        yellow('  [cached] send-notification'),
-        dim('— returned from cache (not re-sent!)'),
-      );
+    console.log('\nRun 2 (same input, new run)');
+    await workflow.run({ task: 'summarize latest research papers' });
 
-      // Both results are identical — same DB record
-      const match = JSON.stringify(result1) === JSON.stringify(result2);
-      console.log(dim(`    ↳ result1 === result2: ${match}`));
+    console.log('\nChecks:');
+    check(callsAfterRun1 === 1, 'run 1 called the tool once for two identical idempotent() calls');
+    check(
+      JSON.stringify(run1.first) === JSON.stringify(run1.second),
+      'run 1: the second call returned the recorded result of the first',
+    );
+    check(webhookCalls === 2, 'run 2 called the tool again: recorded results are not shared between runs');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 
-      // Step 4: Generate final response using the tool output
-      const summary = await ctx.step('generate-summary', () =>
-        mockGenerateText(`Summarize webhook result: ${result1.status}`),
-      );
-      console.log(green('  [ok] generate-summary'), dim(`— ${summary.usage.completionTokens} tokens`));
-
-      return {
-        plan: plan.text,
-        summary: summary.text,
-        webhookId: result1.id,
-        webhookCalls: webhookCallCount,
-      };
-    },
-    { store, eventBus, heartbeatIntervalMs: 1000, staleTimeoutMs: 5000 },
-  );
-
-  // --- Execute the agent ---
-  console.log(cyan('  Agent execution:\n'));
-  webhookCallCount = 0;
-
-  const result = await workflow.run({ task: 'summarize latest research papers' });
-
-  console.log('\n' + dim('─────────────────────────────────────────────────────────'));
-  console.log(cyan('\n Agent completed!\n'));
-  console.log(`  Plan:       ${result.plan}`);
-  console.log(`  Summary:    ${result.summary}`);
-  console.log(`  Webhook ID: ${result.webhookId}`);
-  console.log(
-    yellow(`\n  Webhook was called only ${result.webhookCalls} time (not 2) — idempotent!\n`),
-  );
-
-  // Cleanup
-  store.close();
-  rmSync(dir, { recursive: true });
+  if (failures.length > 0) {
+    console.log(`\n${failures.length} check(s) failed.`);
+    process.exit(1);
+  }
+  console.log('\nAll checks passed.');
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error('Example failed:', error);
+  process.exit(1);
+});

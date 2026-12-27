@@ -13,7 +13,7 @@ Think of it as a transaction log for your agent — every completed operation is
 1. Your workflow calls `ctx.step(name, fn)`.
 2. The runtime computes a deterministic **operation key** for this step.
 3. If no cached outcome exists for that key, `fn` executes and the result is recorded.
-4. On a subsequent recovery run, the same operation key is found in the journal, so the cached result is returned immediately — `fn` is never called again.
+4. When that run is recovered and the step is called again with the same name at the same position, the same operation key is found in the journal, so the cached result is returned immediately and `fn` is not called.
 
 ```mermaid
 sequenceDiagram
@@ -105,14 +105,17 @@ Because keys are positional (`runId + stepName + sequence`), they stop matching 
 
 ### Usage in the Idempotent Decorator
 
-The `idempotent` function uses the same mechanism for tool calls. You provide a custom operation key (or let the system compute one), and the store is checked before executing:
+The idempotency APIs use the same store lookup, with a different key. `idempotent(ctx, name, args, fn)` computes the key from the run id, the name and the arguments. `ctx.idempotent(key, fn)` takes the key you pass:
 
 ```typescript
 const result = await ctx.idempotent('send-email-user-123', async () => {
   return await sendEmail(user);
 });
-// On second call with same key: returns cached result, email not sent again.
+// A later call with the same key returns the recorded result instead of calling fn,
+// in this run or in any other run on the same store, because the key does not contain the run id.
 ```
+
+Neither call is exactly-once: see [What `idempotent()` and `ctx.idempotent()` Actually Do](#what-idempotent-and-ctxidempotent-actually-do).
 
 ## Heartbeats
 
@@ -125,10 +128,10 @@ When a run starts, a `Heartbeat` instance begins updating the run's `lastHeartbe
 ### Stale Detection
 
 A run is considered **stale** when:
-- Its status is `'running'` AND
+- Its status is `'running'` or `'recovering'` AND
 - Its `lastHeartbeat` is older than `staleTimeoutMs` (default: 30 seconds)
 
-The `findStaleRuns(timeoutMs)` query on the journal store returns all runs matching this condition.
+The `findStaleRuns(timeoutMs)` query on the journal store returns all runs matching this condition. Staleness is computed by this query each time; it is not written to the run's status (see [ExecutionRun Lifecycle](#executionrun-lifecycle)).
 
 ### Configuration
 
@@ -153,23 +156,32 @@ The data model has two main entities for tracking execution progress: **Executio
 
 ### ExecutionRun Lifecycle
 
-An `ExecutionRun` transitions through these statuses:
+These are the statuses the runtime writes to the `runs` table:
 
 ```
-pending → running → completed
-                  → failed
-                  → terminated
-         running → stale (detected externally via heartbeat timeout)
+createRun → pending → running ──→ completed | failed | terminated
+                         │
+                         │  stale (derived, see below) + claimRunForRecovery
+                         ▼
+                     recovering ──→ completed | failed | terminated
+                         │
+                         └─ stale again + claimRunForRecovery → recovering
 ```
 
-| Status | Meaning |
-|--------|---------|
-| `pending` | Run created but not yet executing |
-| `running` | Actively executing steps, heartbeat updating |
-| `completed` | All steps finished successfully |
-| `failed` | An unrecoverable error occurred |
-| `stale` | Heartbeat expired — process likely crashed |
-| `terminated` | Explicitly stopped (budget exceeded, loop detected, or kill switch) |
+| Status | Written by | Meaning |
+|--------|-----------|---------|
+| `pending` | `createRun` | Run row created. `DurableWorkflow.run()` and the LangGraph adapter's `beforeAgent` replace it with `running` right away |
+| `running` | `run()`, `beforeAgent` | The run is executing in the process that started it |
+| `recovering` | `claimRunForRecovery` | A recovery has claimed the run and advanced its generation. A run whose recovery was refused with `INCOMPATIBLE_RECOVERY` stays here |
+| `completed` | `run()`, `RecoveryEngine.recover()`, `afterAgent` | The workflow function returned |
+| `failed` | `run()`, `recover()`, `beforeAgent` | The workflow function threw during a normal run or a recovery. The LangGraph adapter's `beforeAgent` also marks matching stale runs `failed` |
+| `terminated` | `terminate()`, graceful stop in `run()` or `recover()` | Stopped by the kill switch, a budget limit or the loop detector |
+
+**`stale` is a condition, not a stored status.** A run is stale when its status is `running` or `recovering` and its `lastHeartbeat` is older than `staleTimeoutMs`. `findStaleRuns()` computes this at query time. `RunStatus` declares a `'stale'` value, but the runtime never writes it, so a run never appears with status `stale`.
+
+A run can also stay in `running` (or `recovering`) indefinitely: when its process crashed and the run has not been recovered yet, or when `run()` ended because the caller's `AbortSignal` fired, which writes no status. Both become stale once the heartbeat stops.
+
+`completed`, `failed` and `terminated` are final: `findStaleRuns()` and `claimRunForRecovery()` only consider `running` and `recovering`.
 
 An `ExecutionRun` tracks aggregate totals:
 
@@ -184,21 +196,24 @@ totals: {
 
 ### Step Lifecycle
 
-Each step within a run has its own status:
+Each step row has its own status. The runtime creates every step directly as `running`:
 
 ```
-pending → running → completed
-                  → failed
-                  → skipped
+createStep → running ──→ completed   (outcome recorded)
+                    └──→ failed      (fn threw)
 ```
 
-| Status | Meaning |
-|--------|---------|
-| `pending` | Step created, not yet executing |
-| `running` | Function is currently executing |
-| `completed` | Function returned successfully, outcome recorded |
-| `failed` | Function threw an error |
-| `skipped` | Step was bypassed (e.g., during partial recovery) |
+| Status | Written by | Meaning |
+|--------|-----------|---------|
+| `running` | `createStep` in `ctx.step()`, `ctx.parallel()`, `ctx.idempotent()` and `withDurability` | The step row exists and its function has started |
+| `completed` | The same calls, after the outcome is recorded; `RecoveryEngine.recover()` for rows that have an outcome but were left `running` | The function returned and its outcome is in the journal |
+| `failed` | `ctx.step()`, `ctx.parallel()` and `withDurability` when the function throws | No outcome was recorded |
+
+A step can stay `running` permanently. This happens when the process died while the function ran (the re-execution during recovery creates a **new** row and the old one is left as it is), when the step's outcome write was fenced, or when the function passed to `ctx.idempotent()` threw, since that call does not mark its step `failed`.
+
+Steps served from the journal during a recovery create no row at all.
+
+`StepStatus` also declares `'pending'` and `'skipped'`. The runtime never writes either; the store only stores them if a caller creates or updates a step with that status itself.
 
 Steps are ordered by a `sequence` number (0-indexed) that determines their position within the run. This sequence is critical for operation key computation and replay ordering.
 
@@ -274,13 +289,16 @@ There is an unavoidable gap between when your function (`fn`) returns and when t
 fn() returns  ──→  [CRASH WINDOW]  ──→  recordOutcome() persists to store
 ```
 
-This is not a bug. It's an inherent property of any system where side effects happen outside a transactional boundary. The library provides **durable replay of persisted outcomes** — once an outcome is written to the journal, it will never re-execute. But it does NOT provide **exactly-once execution of arbitrary external side effects**. Those are fundamentally different guarantees.
+This is not a bug. It's an inherent property of any system where side effects happen outside a transactional boundary. The library provides **durable replay of persisted outcomes**: once an outcome is written to the journal, a recovery of that run returns it instead of calling `fn` again. It does NOT provide **exactly-once execution of external side effects**. Those are different guarantees.
 
-### What `ctx.idempotent()` Actually Guarantees
+### What `idempotent()` and `ctx.idempotent()` Actually Do
 
-`ctx.idempotent()` provides **at-most-once semantics within a single living process**, contingent on the outcome being durably persisted. If the call completes and the outcome is written to the store, subsequent calls with the same operation key return the cached result without re-executing.
+Both look the operation key up in the store before calling `fn`, and return the recorded result if one exists. They differ in the key:
 
-However, at-most-once is **NOT guaranteed** if the process crashes between `fn()` execution and outcome persistence. In that scenario, the outcome was never recorded, so recovery treats it as a fresh step and calls `fn()` again.
+- `idempotent(ctx, name, args, fn)` computes `SHA-256(runId, name, args)`, so a recorded result is only reused within the same run.
+- `ctx.idempotent(key, fn)` uses `key` as is. Outcomes are looked up by key across the whole store, without filtering by run, so a key that does not contain the run id (for example `'charge-order-123'`) also returns a result recorded by an earlier run.
+
+Neither is a guarantee that `fn` runs at most once. If the process crashes between `fn()` and the persistence of its outcome, nothing was recorded, so the next call (or the recovery) calls `fn()` again. Concurrent calls with the same key are not coordinated either (see [Scope and Boundaries](#scope-and-boundaries)).
 
 ### Protecting Non-Idempotent Side Effects
 
@@ -301,32 +319,52 @@ const charge = await ctx.idempotent('charge-order-123', async () => {
 });
 ```
 
-The library handles the common case (process stays alive, outcome gets persisted). External idempotency keys handle the edge case (crash in the window). Use both together for operations requiring stronger guarantees.
+The library reuses a result once it has been persisted. The external idempotency key covers what the library cannot: a crash in the window, or two concurrent calls with the same key.
 
 ## Concurrency Model
 
-Concurrent recovery of the same run is made safe by **single-database generation fencing**. When a stale run is claimed for recovery, its `recovery_generation` token advances by one and the claimant receives that generation. Every ownership-sensitive write (`updateHeartbeat`, `createStep`, `recordOutcome`, `updateStep`, `updateRun`, including `terminate()`) must carry the held generation and is applied only while it still matches the persisted value.
+Concurrent recovery of the same run is coordinated by **single-database generation fencing**. Each run row has a `recovery_generation` column. A normally started run holds generation 0. `claimRunForRecovery` moves a stale run to `recovering` and increments its generation in one `UPDATE ... RETURNING` statement, and the claimant receives the new value.
 
-This is single-database fencing for the documented single-store deployment model — it is **not** distributed leader election or cross-store coordination.
+Every journal write that depends on owning the run carries the generation the writer holds, and the SQL statement only applies when it still matches the persisted value:
+
+| Write | Check in the SQL statement | When it is rejected |
+|---|---|---|
+| `updateRun` (status, metadata, totals; also used by `terminate()`) | `WHERE run_id = ? AND recovery_generation = ?` | Throws `DurableError('FENCED')` |
+| `createStep` | `INSERT ... SELECT ... WHERE (SELECT recovery_generation FROM runs ...) = ?` | Throws `FENCED` |
+| `updateStep` | generation of the step's run, by subquery | Throws `FENCED` |
+| `recordOutcome` | generation of the run that owns the step, by subquery | Throws `FENCED` |
+| `updateHeartbeat` | `WHERE run_id = ? AND recovery_generation = ?` | Returns `false`; the heartbeat stops and emits `heartbeat:fenced` |
+
+`createRun`, `deleteRun`, `deleteRunsOlderThan` and all reads are not fenced. This is fencing against one database. It is **not** distributed leader election or coordination across stores.
+
+### What the fence protects, and what it does not
+
+The fence protects the **journal**: a superseded worker cannot add steps or outcomes to the run, change its status or totals, or keep its heartbeat fresh. It does **not** protect external side effects.
+
+Inside `ctx.step()` the order is: `createStep` (fenced), then `fn()`, then `recordOutcome` (fenced), then `updateStep`. That gives two cases for a worker that has been superseded:
+
+- **Superseded before the step starts.** `createStep` is rejected and `fn` is never called.
+- **Superseded while `fn` is running.** `fn` runs to completion, including any charge, email or model call it makes, and only the following `recordOutcome` is rejected. The new owner does not find an outcome for that step and runs it again. The side effect can therefore happen twice.
+
+`idempotent()`, `ctx.idempotent()` and `withDurability` follow the same order (`createStep` before `fn`). The LangGraph adapter records its outcome after the model call.
 
 ### What Happens With Multiple Workers
 
-If two workers detect the same stale run and both claim it, each claim gets a distinct, strictly increasing generation, and the persisted generation ends at the maximum granted. Only the worker holding that maximum generation (the Fencing_Winner) can write; the superseded worker is fenced:
+If two workers claim the same stale run, each claim gets a distinct, strictly increasing generation, and only the worker holding the highest one can write. The superseded worker learns that it lost the run when one of its writes is rejected, or when its heartbeat is not applied:
 
-- Its ownership-sensitive writes are rejected with `DurableError('FENCED')` — no duplicate step rows, outcomes, or terminal state.
-- Its heartbeat stops beating and emits `heartbeat:fenced`, so it no longer masks its own staleness.
-- It aborts its in-flight execution and yields the run to the winner. It does **not** write a terminal state and does **not** emit `run:failed`.
+- A rejected write throws `DurableError('FENCED')`. `run()` and `RecoveryEngine.recover()` then abort the run's signal, write **no** terminal state and emit **no** `run:failed`. The abort is cooperative: a step function that is already running is not interrupted, and the next `ctx.step()` call throws.
+- A heartbeat that is not applied stops beating and emits `heartbeat:fenced`, so the worker no longer keeps the run looking alive. On its own this does not abort the run; the worker stops at its next rejected write.
 
-Replayed cached outcomes remain harmless, and fresh steps from the loser are blocked by the generation gate, so concurrent recovery does not produce duplicate charges, emails, or LLM calls at the journal level.
+The tests cover two engines that both claim the run before either writes ([`tests/integration/recovery-fencing-race.test.ts`](../tests/integration/recovery-fencing-race.test.ts)), and 40 iterations of two PostgreSQL connections racing `createStep` and `recordOutcome` after both claims ([`tests/integration/postgres-concurrent-fencing.test.ts`](../tests/integration/postgres-concurrent-fencing.test.ts)). In both, the superseded worker leaves no rows and the winner completes.
 
 ### Scope and Boundaries
 
-- **Single database.** The fence serializes claims and writes against one store (PostgreSQL row-level locking; SQLite single-process synchronicity). It is not a substitute for distributed leader election across independent databases.
+- **Single database.** The fence relies on each statement reading the current generation. In SQLite, writes are serialized by the database lock, which also applies when several processes share one file. In PostgreSQL, `createStep`, `updateStep` and `recordOutcome` read the generation through a subquery without an explicit row lock. The case where a claim commits while such a write is in progress is not covered by the current tests, so its behavior is not verified.
 - **Side-effect window.** A crash between `fn()` returning and `recordOutcome()` persisting can still re-execute an external side effect on recovery. Pair non-idempotent side effects with external idempotency keys.
-- **Concurrent same-key `idempotent()` is not single-flighted.** Two concurrent calls with the same operation key (same process or across processes) can both find no persisted outcome and both run `fn()`. The `UNIQUE(operation_key)` constraint still prevents duplicate persistence — only one outcome is stored — but the side effect may have run twice. There is deliberately no in-process lock or single-flight coordination in v0.1.1; use external idempotency keys for non-idempotent side effects.
-- **LangGraph adapter.** The LangGraph adapter recovery path is deliberately outside the fence: it uses a create-new-run model (marks matching stale runs failed, starts a fresh run) rather than reclaiming a generation.
+- **Concurrent same-key `idempotent()` is not single-flighted.** Two concurrent calls with the same operation key (same process or across processes) can both find no persisted outcome and both run `fn()`. The `UNIQUE(operation_key)` constraint still prevents duplicate persistence (only one outcome is stored), but the side effect may have run twice. There is no in-process lock or single-flight coordination; use external idempotency keys for non-idempotent side effects.
+- **LangGraph adapter.** The LangGraph adapter recovery path is outside the fence: it creates a new run and marks the matching stale runs `failed` instead of claiming a generation.
 
-### Safe Deployment Patterns
+### Deployment notes
 
-- **Any number of recovery workers against one store:** generation fencing ensures only the latest claimant persists, so multiple workers can safely race to recover the same run.
-- **Partition by run ID (optional optimization):** route recovery to a deterministic worker based on run ID hash to reduce wasted, fenced work — not required for correctness.
+- **Several recovery workers against one store:** the fence ensures that only the latest claimant's journal writes are accepted. It does not stop a superseded worker from finishing a step function that had already started.
+- **Partition by run ID (optional):** routing recovery for a run to a deterministic worker reduces fenced, wasted work. It is not required for journal correctness.

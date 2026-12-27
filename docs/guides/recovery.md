@@ -1,6 +1,8 @@
 # Recovery Guide
 
-Durable-agents provides automatic crash recovery for AI agent workflows. When a process dies mid-execution, the library detects the stale run and replays completed steps from the journal — no LLM calls are re-executed, no money is wasted.
+When a process dies in the middle of a run, the run is left in `running` with a heartbeat that stops advancing. Recovery picks up **that existing run**: it claims it, calls the workflow function again with the stored input, and returns the recorded result for every step whose outcome was journaled before the crash. Steps without a recorded outcome, including the one that was interrupted, run again. Recovery does not provide exactly-once execution.
+
+Recovery is not the same as starting the workflow again. `workflow.run()` always creates a **new** run with a new id and executes every step; it never resumes a crashed run, which stays in `running` until it is recovered.
 
 This guide covers how crash detection works, what happens during recovery, and how to configure and trigger it.
 
@@ -43,12 +45,12 @@ When recovery is triggered (either automatically or manually), the `RecoveryEngi
 ```mermaid
 flowchart TD
     A[detectStaleRuns] --> B[Load steps for run]
-    B --> C[Build replayCursor from completed outcomes]
+    B --> C[Build replayCursor from all recorded outcomes]
     C --> D[Create DurableContext in replay mode]
     D --> E[Re-invoke workflow function]
     E --> F{Operation key in cursor?}
     F -->|Yes| G[Return cached result — no execution]
-    F -->|No| H[Switch to fresh mode — execute function]
+    F -->|No| H[Execute function, record outcome]
     G --> I{More steps?}
     H --> I
     I -->|Yes| F
@@ -58,14 +60,13 @@ flowchart TD
 
 ### Step-by-step breakdown
 
-1. **detectStaleRuns** — Query the store for runs where `now - lastHeartbeat > staleTimeoutMs`
-2. **Load steps** — Fetch all steps belonging to the stale run, ordered by sequence
-3. **Build replayCursor** — For each completed step, load its outcome records into a `Map<operationKey, OutcomeRecord>`
-4. **Create DurableContext(replay)** — Instantiate a context with `mode: 'replay'` and the populated cursor
-5. **Re-invoke fn** — Call the original workflow function with the recovery context and the original input
-6. **Replay cached steps** — Each `ctx.step()` call checks the cursor; if a matching operation key exists, the cached result is returned immediately without executing the function
-7. **Execute remaining fresh** — Once the cursor is exhausted, subsequent steps execute normally (fresh mode)
-8. **Mark completed** — Update the run status to `completed` and increment the `recoveryCount`
+1. **detectStaleRuns** — Query the store for runs in `running` or `recovering` whose `lastHeartbeat` is older than `staleTimeoutMs`
+2. **Claim** — `claimRunForRecovery(runId)` moves the run to `recovering` and increments its `recovery_generation` (done by `autoRecover`, or by your code before calling `recover()`)
+3. **Check the version** — If the run's stored `workflowVersion` does not match the current one, stop with `INCOMPATIBLE_RECOVERY` before anything else happens
+4. **Build replayCursor** — Load the outcomes recorded for **every** step of the run, whatever the step's status, into a `Map<operationKey, OutcomeRecord>`. A step that was interrupted before its outcome was recorded contributes nothing
+5. **Re-invoke fn** — Call the workflow function again from the beginning, with the recovery context and the original input
+6. **Look up each step** — Each `ctx.step()` call computes its key and checks the cursor. If the key is there, the recorded result is returned without calling the function; if not, the function runs and its outcome is recorded. Being in the cursor is not enough: the step must be called with the same name at the same position
+7. **Mark completed** — Mark step rows that had an outcome but were still `running` as `completed`, update the run status to `completed`, increment `recoveryCount` and emit `run:recovered`
 
 ---
 
@@ -77,10 +78,10 @@ During recovery, the workflow function is called again from the beginning. But c
 
 1. Computes the operation key: `SHA-256(runId + name + sequence)`
 2. Checks if that key exists in the replay cursor
-3. If found → returns the cached `result` from the journal (the `fn` is never called)
+3. If found → returns the cached `result` from the journal (the `fn` is not called)
 4. If not found → executes `fn` normally and records the outcome
 
-This means your LLM calls, API requests, and expensive computations from before the crash are never repeated. The journal acts as a deterministic replay log.
+Work whose outcome was recorded before the crash is therefore not repeated. Work whose outcome was not recorded is: the step that was running when the process died (its side effects may already have happened), and any step that is no longer called with the same name at the same position. See [Crash Window](../concepts.md#crash-window-side-effect-window).
 
 ### Operation Key Matching
 
@@ -94,12 +95,12 @@ As long as the workflow function calls steps in the same order with the same nam
 
 ### The Fresh/Replay Mode Switch
 
-The context starts in `replay` mode. As steps execute:
+The context starts in `replay` mode, but the mode does not decide anything on its own. Every `ctx.step()` call does the same lookup:
 
-- **Replay phase**: operation key found in cursor → return cached result, no side effects
-- **Fresh phase**: operation key not found → execute the function, record the outcome to the journal
+- **Key found in the cursor** → return the cached result; `fn` is not called
+- **Key not found** → execute the function and record the outcome to the journal
 
-The switch from replay to fresh happens naturally as the cursor is exhausted. There is no explicit mode toggle — the cursor lookup determines the behavior.
+The cursor is not consumed in order, so a later step can still be served from it after an earlier step has run fresh.
 
 ---
 
@@ -164,12 +165,12 @@ const workflow = new DurableWorkflow('research-agent', agentFn, {
 When `autoRecover` is enabled, the workflow:
 
 1. Schedules recovery asynchronously (via `queueMicrotask`) — does not block construction
-2. Calls `detectStaleRuns()` on the configured store
+2. Calls `detectStaleRuns()` on the configured store, **once**
 3. Filters to only runs matching this workflow's name (ignoring stale runs from other workflows)
-4. Recovers each matching run sequentially, using the original input stored in the run's metadata
+4. Claims and recovers each matching run sequentially, passing the workflow's `workflowVersion` and the original input stored in the run's metadata
 5. Isolates failures — if one run fails to recover, the engine continues with the remaining runs
 
-This is useful for process restarts: when your server comes back up, it automatically picks up where it left off.
+There is no later scan. A run that is not yet stale when the workflow is constructed (with the default `staleTimeoutMs`, a run that crashed less than 30 seconds earlier) is not recovered by that process. For a restart to pick a crashed run up, all of these must hold: the same store, a `DurableWorkflow` with the same name and a compatible `workflowVersion`, a workflow function that calls the same steps in the same order, and a run that is already stale. [Getting Started](../getting-started.md#what-a-recovery-needs) shows this with a real process kill.
 
 ### Listening to recovery events
 
@@ -189,10 +190,12 @@ workflow.on('run:failed', (event) => {
 
 ## Manual Recovery via CLI
 
-For manual intervention, use the CLI to **detect** stale runs. The `recover` command reports stale runs but does not re-execute them — actual recovery happens in a workflow process running with `autoRecover` enabled.
+The CLI can **detect** stale runs; it cannot recover them. The `recover` command lists the runs that a recovery would pick up and exits: it does not claim them or re-execute anything. Recovery itself only happens in a process that constructs the workflow with `autoRecover` enabled, or that calls `RecoveryEngine.recover()`.
+
+The package is not published to npm, so run the CLI from a built checkout of this repository (`pnpm build`) with `node dist/cli.js`. With the SQLite store, a `--db` path that does not exist yet is created as an empty database, and the command then reports that no stale runs were found.
 
 ```bash
-npx durable-agents recover --db ./agent.db --timeout 30000
+node dist/cli.js recover --db ./agent.db --timeout 30000
 ```
 
 ### Options
@@ -207,21 +210,21 @@ npx durable-agents recover --db ./agent.db --timeout 30000
 
 ```bash
 # Detect stale runs in a SQLite database
-npx durable-agents recover --db ./my-agent.db
+node dist/cli.js recover --db ./my-agent.db
 
 # Detect with a custom timeout (2 minutes)
-npx durable-agents recover --db ./my-agent.db --timeout 120000
+node dist/cli.js recover --db ./my-agent.db --timeout 120000
 
 # Detect from a PostgreSQL database
-npx durable-agents recover --postgres postgresql://localhost:5432/agents
+node dist/cli.js recover --postgres postgresql://localhost:5432/agents
 ```
 
 ### Output
 
 ```
 Detected 2 stale run(s):
-  Stale run: a1b2c3d4 (research-agent)
-  Stale run: e5f6g7h8 (summarize-agent)
+  Stale run: 3f2c9a1e-7b4d-4e1a-9c2f-5d8e6a7b1c0d (research-agent)
+  Stale run: 8a1d4e2b-0c9f-4b7e-a3d5-2e6f9c8b4a1d (summarize-agent)
 
 Summary: 2 stale run(s) detected.
 Note: Run your workflow process with autoRecover enabled to perform actual recovery.
@@ -265,7 +268,7 @@ When using `autoRecover`, recovery failures are isolated per-run. The engine cat
 
 The heartbeat restarts during recovery, so a live recovery keeps its run fresh and other workers stop treating it as stale. That alone is a timing-based deterrent, not a guarantee — two workers can still claim the same stale run before either refreshes the heartbeat.
 
-The actual guarantee is **generation fencing**. `claimRunForRecovery` advances a monotonic `recovery_generation` token and returns it in the `RecoveryClaim`. Every ownership-sensitive write (`updateHeartbeat`, `createStep`, `recordOutcome`, `updateStep`, `updateRun`, and `terminate()`) must carry the held generation and is applied only while it still matches the persisted value. When two workers race, each claim gets a distinct, strictly increasing generation; only the highest-generation holder can write, and the superseded worker's writes are rejected with `DurableError('FENCED')`. The fenced worker stops its heartbeat, aborts in-flight work, and writes no terminal state (it does not emit `run:failed`) — it yields the run to the winner.
+The actual guarantee is **generation fencing**. `claimRunForRecovery` advances a monotonic `recovery_generation` token and returns it in the `RecoveryClaim`. Every ownership-sensitive write (`updateHeartbeat`, `createStep`, `recordOutcome`, `updateStep`, `updateRun`, and `terminate()`) must carry the held generation and is applied only while it still matches the persisted value. When two workers race, each claim gets a distinct, strictly increasing generation; only the highest-generation holder can write, and the superseded worker's writes are rejected with `DurableError('FENCED')`. The fenced worker stops its heartbeat, aborts its run's signal, and writes no terminal state (it does not emit `run:failed`) — it yields the run to the winner. The abort is cooperative: a step function that was already running finishes, and any side effect it had still happens; only its outcome write is rejected. See [What the fence protects, and what it does not](../concepts.md#what-the-fence-protects-and-what-it-does-not).
 
 This is single-database fencing for the documented single-store deployment model, **not** distributed leader election. The LangGraph adapter recovery path is deliberately outside the fence: it uses a create-new-run model (marks matching stale runs failed, starts a fresh run) rather than reclaiming a generation.
 

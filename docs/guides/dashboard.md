@@ -78,10 +78,10 @@ try {
 
 ## Starting via CLI
 
-The dashboard ships as a CLI command — no application code needed:
+The dashboard can also be started from the CLI, with no application code. The package is not published to npm, so run the CLI from a built checkout of this repository (`pnpm build`):
 
 ```bash
-npx durable-agents dashboard --port 3100 --db ./agent.db
+node dist/cli.js dashboard --port 3100 --db ./agent.db
 ```
 
 ### CLI Options
@@ -95,7 +95,7 @@ npx durable-agents dashboard --port 3100 --db ./agent.db
 Using PostgreSQL:
 
 ```bash
-npx durable-agents dashboard --postgres postgresql://localhost:5432/agents
+node dist/cli.js dashboard --postgres postgresql://localhost:5432/agents
 ```
 
 The CLI connects to the specified store and opens the dashboard. Press `Ctrl+C` to stop.
@@ -110,7 +110,7 @@ The root page (`/`) displays all workflow runs in a table:
 |--------|-------------|
 | Run ID | Truncated identifier, links to run detail |
 | Workflow | The `name` from `RunConfig` |
-| Status | Badge showing `pending`, `running`, `recovering`, `completed`, `failed`, `stale`, or `terminated` |
+| Status | Badge with the stored run status: `pending`, `running`, `recovering`, `completed`, `failed` or `terminated` (see [ExecutionRun Lifecycle](../concepts.md#executionrun-lifecycle)) |
 | Cost | Total USD cost of the run |
 | Steps | Number of completed steps |
 | Created | Timestamp when the run started |
@@ -126,7 +126,9 @@ http://localhost:3100/?sort=cost&status=running
 
 Supported `sort` values: `status`, `cost`, `steps`, `createdAt`, `updatedAt`.
 
-Supported `status` values: any valid run status (`running`, `completed`, `failed`, `stale`).
+The `status` filter is an exact match on the stored run status, so the useful values are `pending`, `running`, `recovering`, `completed`, `failed` and `terminated`. Staleness is not a stored status: `?status=stale` always returns an empty list, and a stale run is listed under `running` or `recovering`. To list the runs that are stale right now, use the [`recover` CLI command](#cli-recovery-command).
+
+The badge styles also cover `stale` and the step status `skipped`, which are declared in the types, but the runtime never writes either value.
 
 ## Run Detail
 
@@ -158,7 +160,7 @@ The timeline table shows every step in execution order:
 
 ### Recovery Indicators
 
-Steps with `attempt > 1` display a recovery badge (`↻ recovered`) and are highlighted in the table. This makes it easy to see which steps were replayed from the journal after a crash.
+The view highlights steps with `attempt > 1` with a `↻ recovered` badge, but the runtime always creates steps with `attempt: 1` and never increments it, so the badge does not appear in practice. Steps served from the journal during a recovery create no new row. A step that was interrupted by a crash and re-executed appears twice: the old row stays `running` and the re-execution is a new row. The run's **Recoveries** count shows whether it was recovered.
 
 ## SSE Event Stream
 
@@ -220,10 +222,10 @@ The `/events` endpoint only works if you pass an `eventBus` to `startDashboard`.
 
 ## CLI Recovery Command
 
-The `recover` command scans for stale runs and reports their status:
+The `recover` command lists stale runs. Despite its name, it does not recover them:
 
 ```bash
-npx durable-agents recover --db ./agent.db
+node dist/cli.js recover --db ./agent.db
 ```
 
 ### Flags
@@ -236,12 +238,12 @@ npx durable-agents recover --db ./agent.db
 
 ### What It Reports
 
-The command detects runs whose heartbeat has exceeded the timeout and reports them (it does not re-execute them — recovery happens in a workflow process with `autoRecover` enabled):
+The command detects runs in `running` or `recovering` whose heartbeat is older than the timeout and prints them. It does not claim or re-execute them; recovery happens in a process that constructs the workflow with `autoRecover` enabled or calls `RecoveryEngine.recover()` (see the [Recovery Guide](./recovery.md#manual-recovery-via-cli)):
 
 ```
 Detected 2 stale run(s):
-  Stale run: a1b2c3d4 (research-workflow)
-  Stale run: e5f6g7h8 (summarize-workflow)
+  Stale run: 3f2c9a1e-7b4d-4e1a-9c2f-5d8e6a7b1c0d (research-workflow)
+  Stale run: 8a1d4e2b-0c9f-4b7e-a3d5-2e6f9c8b4a1d (summarize-workflow)
 
 Summary: 2 stale run(s) detected.
 Note: Run your workflow process with autoRecover enabled to perform actual recovery.
@@ -253,4 +255,4 @@ If all runs are healthy:
 All runs are healthy — no stale runs found.
 ```
 
-Use `--timeout` to control how long a run must be silent before it's considered stale. The default (30 seconds) matches the library's default heartbeat interval.
+Use `--timeout` to control how long a run must be silent before it's considered stale. The default (30 seconds) matches the library's default `staleTimeoutMs`; the default heartbeat interval is 10 seconds. A run is reported once its last heartbeat is older than the timeout, so with the defaults a crashed run appears after about 30 seconds.

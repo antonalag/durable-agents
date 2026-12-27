@@ -20,9 +20,11 @@ describe('concurrency-model documentation', () => {
   it('docs/concepts.md documents generation fencing for concurrent recovery', () => {
     const content = readFileSync(conceptsPath, 'utf-8');
 
+    expect(content).toContain('## Concurrency Model');
     expect(content).toContain('generation fencing');
     expect(content).toContain('recovery_generation');
-    expect(content).toContain('concurrent recovery');
+    expect(content).toMatch(/Concurrent recovery of the same run is coordinated by/);
+    expect(content).toContain("DurableError('FENCED')");
   });
 
   it('docs/concepts.md scopes fencing as single-database, not distributed', () => {
@@ -32,11 +34,14 @@ describe('concurrency-model documentation', () => {
     expect(content).toContain('not** distributed leader election');
   });
 
-  it('README.md Known Limitations describes single-database fencing', () => {
+  it('README.md documents fencing and scopes it to a single database', () => {
     const content = readFileSync(readmePath, 'utf-8');
 
-    expect(content).toContain('## Known Limitations');
-    expect(content).toContain('Single-database fencing');
-    expect(content).toContain('not** distributed leader election');
+    expect(content).toContain('Generation fencing');
+    expect(content).toContain('recovery_generation');
+    expect(content).toContain('## What it does not guarantee');
+    expect(content).toContain('**No distributed coordination.**');
+    expect(content).toContain('Fencing works against a single database');
+    expect(content).toContain('not leader election across stores');
   });
 });

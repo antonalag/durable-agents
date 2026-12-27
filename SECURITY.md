@@ -1,15 +1,8 @@
 # Security Policy
 
-## Supported Versions
+## Project Status
 
-durable-agents is pre-1.0 software. Security fixes are applied to the latest
-released `0.x` minor line only. Older versions are not patched — please upgrade
-to the most recent release before reporting an issue.
-
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
-| < 0.1   | :x:                |
+durable-agents is an experimental case study. It is not published to npm, it has no releases or git tags, and nobody is committed to maintaining it. No version is formally supported, and there is no commitment to issue security fixes.
 
 ## Reporting a Vulnerability
 
@@ -21,7 +14,7 @@ Report vulnerabilities privately through one of these channels:
 1. **GitHub Security Advisories (preferred).** Open a private report via the
    ["Report a vulnerability"](https://github.com/antonalag/durable-agents/security/advisories/new)
    button on the repository's **Security** tab. This keeps the report
-   confidential until a fix is published.
+   confidential until it is disclosed.
 2. **Email.** If you cannot use GitHub Security Advisories, email
    **anjoalDev@gmail.com** with the details below.
 
@@ -34,12 +27,7 @@ Please include as much of the following as you can:
 
 ## What to Expect
 
-- **Acknowledgement** within 5 business days of your report.
-- An initial assessment and severity classification, and we will keep you
-  updated on progress toward a fix.
-- Coordinated disclosure: we will agree on a disclosure timeline with you and
-  credit you in the advisory unless you prefer to remain anonymous.
-- If a report is declined, we will explain why.
+There is no service-level agreement. Reports are read and handled on a best-effort basis, with no guaranteed acknowledgement time, fix, or release. Any fix would be made on `main` only; no patch releases are produced. If you want to disclose publicly, you do not need to wait for a response, but please allow a reasonable period after sending a private report.
 
 ## Scope
 
@@ -51,14 +39,14 @@ In scope:
 Out of scope:
 
 - Vulnerabilities in third-party dependencies — report those to the respective
-  maintainers (we will still upgrade once a fix is available).
+  maintainers.
 - Issues that require a pre-compromised host, a malicious `costFunction` or
   workflow function supplied by the operator, or physical/privileged access to
   the machine running the runtime.
 
 ## Dashboard Deployment
 
-The web dashboard (`durable-agents/dashboard` and `npx durable-agents dashboard`)
+The web dashboard (`durable-agents/dashboard` and `node dist/cli.js dashboard`)
 has **no authentication or authorization**. Anyone who can reach its port can
 read run listings, step timelines, costs, and the `/events` stream.
 
